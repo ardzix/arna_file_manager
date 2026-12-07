@@ -7,13 +7,15 @@ COMMIT=$(cat release-commit.txt)
 case "$RELEASE_ID" in b[0-9]*-*) ;; *) exit 1 ;; esac
 case "$RELEASE_ID$COMMIT" in *[!a-z0-9-]*) exit 1 ;; esac
 REMOTE="/root/arnatech-releases/storage-$RELEASE_ID"
+# The public website hostname can point at its CDN. SSH uses the verified Swarm manager address.
+MANAGER="root@172.105.124.43"
 KNOWN_HOSTS=deploy/ssh_known_hosts
 test -s "$KNOWN_HOSTS"
 ssh_manager() {
-  ssh -i "$STORAGE_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 root@arnatech.id "$@"
+  ssh -i "$STORAGE_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 "$MANAGER" "$@"
 }
 copy_private() {
-  scp -i "$STORAGE_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 "$1" "root@arnatech.id:$REMOTE/$2"
+  scp -i "$STORAGE_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 "$1" "$MANAGER:$REMOTE/$2"
 }
 if [ "$PHASE" = stage ]; then
   ssh_manager "umask 077; mkdir -p '$REMOTE/registry'; chmod 700 '$REMOTE' '$REMOTE/registry'"

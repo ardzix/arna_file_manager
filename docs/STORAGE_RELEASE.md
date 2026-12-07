@@ -5,7 +5,8 @@ the job's existing Git credentials. It tests the exact image before publishing,
 then validates configuration, migrates once and rolls the existing `file_manager`
 service by immutable digest. The release job defaults `DEPLOY=false`;
 enable it only for an intended rollout. Job concurrency and a manager lock serialize
-releases. The approved manager is `arnatech.id` and image platform Linux/amd64.
+releases. SSH and SCP use the approved Swarm manager at `172.105.124.43` with
+the pinned keys in `deploy/ssh_known_hosts`. The image platform is Linux/amd64.
 
 Existing credential IDs stay unchanged: `file-manager-env`, `sso_public_pem`,
 `stag-arnatech-sa-01`, `ard-dockerhub`. Add the backend-only
