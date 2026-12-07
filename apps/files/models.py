@@ -44,6 +44,34 @@ class TimestampedModel(models.Model):
         abstract = True
 
 
+class CRMAttachment(TimestampedModel):
+    """Private CRM media, separate from the file browser and public sharing routes."""
+
+    attachment_id = models.UUIDField()
+    organization_id = models.UUIDField()
+    tenant_id = models.UUIDField()
+    service_id = models.UUIDField()
+    filename = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=32)
+    size_bytes = models.PositiveIntegerField()
+    storage_bucket = models.CharField(max_length=255)
+    ready_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["service_id", "organization_id", "tenant_id", "attachment_id"],
+                name="crm_attachment_service_tenant_id",
+            ),
+        ]
+
+    def storage_key(self, stage):
+        return (
+            f"crm-attachments/{stage}/{self.service_id}/{self.organization_id}/"
+            f"{self.tenant_id}/{self.attachment_id}"
+        )
+
+
 class Folder(TimestampedModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="children")

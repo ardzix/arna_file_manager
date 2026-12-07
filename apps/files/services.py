@@ -16,13 +16,14 @@ class S3MultipartService:
     def _enabled(self) -> bool:
         return bool(settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY)
 
-    def _client(self) -> BaseClient:
+    def _client(self, *, config=None) -> BaseClient:
         return boto3.client(
             "s3",
             endpoint_url=settings.S3_ENDPOINT_URL,
             region_name=settings.S3_REGION_NAME,
             aws_access_key_id=settings.S3_ACCESS_KEY_ID,
             aws_secret_access_key=settings.S3_SECRET_ACCESS_KEY,
+            config=config,
         )
 
     def create_storage_key(self, owner_scope: str, owner_id: str, file_id: uuid.UUID) -> str:

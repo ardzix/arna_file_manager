@@ -6,6 +6,7 @@ from drf_yasg import openapi
 from drf_yasg.views import get_schema_view
 
 from apps.files.views import FileResolveView, FileShareResolveView
+from apps.files.crm_attachments import CRMAttachmentView, CRMAttachmentCompleteView
 from apps.authn.health import LiveView, ReadyView
 
 schema_view = get_schema_view(
@@ -29,6 +30,10 @@ urlpatterns = [
     path("redoc", schema_view.with_ui("redoc", cache_timeout=0), name="redoc"),
     path("api/", include("apps.files.urls")),
     path("api/v1/", include("apps.files.urls")),
+    path("api/v1/crm-attachments/<uuid:organization_id>/<uuid:tenant_id>/<uuid:attachment_id>",
+         CRMAttachmentView.as_view(), name="crm-attachment"),
+    path("api/v1/crm-attachments/<uuid:organization_id>/<uuid:tenant_id>/<uuid:attachment_id>/complete",
+         CRMAttachmentCompleteView.as_view(), name="crm-attachment-complete"),
     path("s/<str:token>", FileShareResolveView.as_view(), name="file-share-resolve"),
     path("<uuid:file_id>", FileResolveView.as_view(), name="file-resolve"),
 ]
