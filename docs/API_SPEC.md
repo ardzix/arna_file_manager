@@ -349,3 +349,20 @@ Example: SSO profile picture upload.
 5. Frontend saves returned `url` into SSO `profile_picture`
 
 This keeps the SSO service independent from storage implementation details.
+
+## Private CRM Attachments
+
+`/api/v1/crm-attachments/{organization_id}/{tenant_id}/{attachment_id}` is reserved for an Arna SSO service token with the `storage` audience and `storage.crm_attachments` scope. The signed `org_id` must match the route. A signed `tenant_id`, when present, must also match. CRM authorizes access to the tenant and conversation before it calls File Manager. Every operation uses the service, organization, tenant, and attachment UUIDs to locate the file.
+
+| Request | Result |
+| --- | --- |
+| `POST` to the attachment URL with `filename`, `content_type` and `size_bytes` | `201` on first use, or `200` for matching pending metadata. Returns `upload_url` and `upload_headers`. |
+| `PUT` raw file bytes to `upload_url` with the returned headers | Writes to the staging prefix. The signer binds the exact `Content-Length` and `Content-Type`. Use a fixed-size file body so the client supplies `Content-Length`. The URL expires after 10 minutes. |
+| `POST` to the attachment URL plus `/complete` | Verifies size and file format markers, then publishes the checked bytes to a separate private object. Returns `filename`, `content_type` and `size_bytes`. Safe to repeat after success. |
+| `GET` from the attachment URL | Returns the same metadata and a signed `url` for a completed file. The URL expires after 60 seconds. PDF is downloaded. Images can be displayed inline, or requested with `?download=1`. |
+
+Allowed types are JPEG, PNG, and PDF with a limit of 10 MiB each. Format detection checks file markers and size. This does not perform antivirus scanning or parse documents. URLs are temporary bearer credentials. Keep them out of logs and persist the attachment UUID in CRM.
+
+Error responses use `error`, `detail`, and `request_id`. A conflicting re-init with different metadata returns `409 attachment_conflict`. Re-init after completion returns `409 attachment_already_completed`. The caller can recover through `GET`. Completion before a successful PUT returns `409 attachment_upload_missing`. Unavailable storage returns `503 storage_unavailable`.
+
+The backing bucket must be private. For direct browser uploads, configure S3 CORS for `PUT` and `Content-Type` from the authorized dashboard origins and verify the signed PUT from a browser. Set object lifecycle expiry on `crm-attachments/pending/` after a period longer than the 10-minute upload window. Exclude `crm-attachments/ready/` from this expiry. A replay of an unexpired upload URL can write only to staging. Ready files are exposed through the CRM service route and are absent from generic File Manager listing and sharing. Choose retention for ready files separately with the CRM data owner.
