@@ -366,3 +366,26 @@ Allowed types are JPEG, PNG, and PDF with a limit of 10 MiB each. Format detecti
 Error responses use `error`, `detail`, and `request_id`. A conflicting re-init with different metadata returns `409 attachment_conflict`. Re-init after completion returns `409 attachment_already_completed`. The caller can recover through `GET`. Completion before a successful PUT returns `409 attachment_upload_missing`. Unavailable storage returns `503 storage_unavailable`.
 
 The backing bucket must be private. For direct browser uploads, configure S3 CORS for `PUT` and `Content-Type` from the authorized dashboard origins and verify the signed PUT from a browser. Set object lifecycle expiry on `crm-attachments/pending/` after a period longer than the 10-minute upload window. Exclude `crm-attachments/ready/` from this expiry. A replay of an unexpired upload URL can write only to staging. Ready files are exposed through the CRM service route and are absent from generic File Manager listing and sharing. Choose retention for ready files separately with the CRM data owner.
+
+## Private Event Media
+
+The Wedding backend owns QR sessions, package entitlements, per-event quotas, and gallery moderation. Arna Storage owns the object keys, upload verification, private delivery, and deletion. Event media is accessed through this API with a grant and upload ID.
+
+Call Storage from the server with a scoped SSO service token for audience `storage`. Use a dedicated trusted provisioning identity for `storage.event_media.grants.manage`. The provisioner resolves the verified customer organization and ArnaSite tenant and binds the event to the Wedding runtime's SSO service UUID. Keep the provisioning credential separated from the runtime that handles guest requests. The Wedding backend must check the guest session and event eligibility before selecting any grant or upload.
+
+All routes below are relative to `/api/v1/event-media`.
+
+| Request | Required scope and result |
+| --- | --- |
+| `POST /grants` with `organization_id`, `tenant_id`, `event_id`, and `service_id` | `storage.event_media.grants.manage`. Returns `grant_id`; reuse the same verified binding on retry. |
+| `DELETE /grants/{grant_id}` | `storage.event_media.grants.manage`. Revokes the grant. Use Wedding's upload-window rules when the owner still needs gallery access after uploads close. |
+| `POST /grants/{grant_id}/uploads` with `upload_id`, `filename`, `content_type`, and `size_bytes` | `storage.event_media.upload`. Pick one UUID per selected file and reuse it on retry. Save it alongside the eventual `file_id`. |
+| `POST /grants/{grant_id}/uploads/{upload_id}/complete` | `storage.event_media.upload`. Validates the stored photo and returns private media metadata. Repeat the same request to recover its result. |
+| `GET /grants/{grant_id}/files/{file_id}/download` | `storage.event_media.read`. Authorize the gallery audience in Wedding before forwarding the short-lived URL. The upload ID is also accepted at `GET /grants/{grant_id}/uploads/{upload_id}/download`. |
+| `DELETE /grants/{grant_id}/uploads/{upload_id}` | `storage.event_media.delete`. Withdraw the media and remove the final object. The original service may perform this operation after grant revocation to honor retention. |
+
+Forward only the upload URL and required headers to the guest. Use the raw file or Blob as the `PUT` body so the browser supplies the signed `Content-Length`, and send the returned `Content-Type`. The URL is valid for at most five minutes (`expires_at`). Retry capability issuance through the same upload intent until `intent_expires_at`, 15 minutes from creation. Verify against the deployed object provider from the Wedding origin, including the CORS preflight.
+
+This API accepts static JPEG, PNG, and WebP up to 20 MiB and 20 megapixels. Completion processes one photo synchronously. Storage decodes and re-encodes the image, drops metadata, and saves a separate private result. A ready result can enter Wedding moderation. Bound concurrent completion requests in Wedding and verify peak event load before public rollout. Signed download URLs are valid for 60 seconds. Grant revocation blocks further URL issuance and completion. Issued URLs keep their provider expiry. Keep upload and download URLs out of logs.
+
+The included Storage supervisor runs `python manage.py cleanup_event_media --watch` every five minutes. The command also supports a one-shot run. For production, apply an object-store lifecycle rule to `event-media/staging/` as a backstop for late writes and incomplete sessions. Scope the rule to staging, include noncurrent staging versions if versioning is enabled, and keep final files on the product's retention policy. Confirm the running container's supervisor configuration includes the cleanup program when using a mounted override.
