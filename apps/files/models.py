@@ -3,6 +3,7 @@ import uuid
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.utils import timezone
 
 
 class OwnerScope(models.TextChoices):
@@ -70,6 +71,74 @@ class CRMAttachment(TimestampedModel):
             f"crm-attachments/{stage}/{self.service_id}/{self.organization_id}/"
             f"{self.tenant_id}/{self.attachment_id}"
         )
+
+
+class EventMediaGrant(TimestampedModel):
+    """An immutable tenant/event binding approved by the event provisioner."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization_id = models.UUIDField()
+    tenant_id = models.UUIDField()
+    event_id = models.UUIDField(unique=True)
+    service_id = models.UUIDField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+
+class EventMediaUpload(TimestampedModel):
+    """A private photo intent and its sanitized result, owned by its grant."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    grant = models.ForeignKey(EventMediaGrant, on_delete=models.PROTECT, related_name="uploads")
+    upload_id = models.UUIDField()
+    filename = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=32)
+    size_bytes = models.PositiveIntegerField()
+    storage_bucket = models.CharField(max_length=255)
+    expires_at = models.DateTimeField()
+    ready_at = models.DateTimeField(null=True, blank=True)
+    deleted_at = models.DateTimeField(null=True, blank=True)
+    staged_cleaned_at = models.DateTimeField(null=True, blank=True)
+    final_cleaned_at = models.DateTimeField(null=True, blank=True)
+    final_content_type = models.CharField(max_length=32, blank=True, default="")
+    final_size_bytes = models.PositiveIntegerField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["grant", "upload_id"], name="event_media_grant_upload_id"),
+        ]
+        indexes = [
+            models.Index(
+                fields=["expires_at"], condition=models.Q(staged_cleaned_at__isnull=True),
+                name="event_media_stage_cleanup_idx",
+            ),
+            models.Index(
+                fields=["deleted_at"],
+                condition=models.Q(deleted_at__isnull=False, final_cleaned_at__isnull=True),
+                name="event_media_final_cleanup_idx",
+            ),
+        ]
+
+    @property
+    def status(self):
+        if self.deleted_at is not None:
+            return "deleted"
+        return "ready" if self.ready_at is not None else "pending"
+
+    @property
+    def upload_url_seconds(self):
+        return max(0, int((self.expires_at - timezone.now()).total_seconds()))
+
+    def _storage_key(self, stage):
+        grant = self.grant
+        return f"event-media/{stage}/{grant.organization_id}/{grant.tenant_id}/{grant.event_id}/{self.id}"
+
+    @property
+    def staging_key(self):
+        return self._storage_key("staging")
+
+    @property
+    def final_key(self):
+        return self._storage_key("final")
 
 
 class Folder(TimestampedModel):

@@ -7,6 +7,14 @@ from drf_yasg.views import get_schema_view
 
 from apps.files.views import FileResolveView, FileShareResolveView
 from apps.files.crm_attachments import CRMAttachmentView, CRMAttachmentCompleteView
+from apps.files.event_media import (
+    EventMediaDownloadView,
+    EventMediaGrantCreateView,
+    EventMediaGrantRevokeView,
+    EventMediaUploadCompleteView,
+    EventMediaUploadCreateView,
+    EventMediaUploadDeleteView,
+)
 from apps.authn.health import LiveView, ReadyView
 
 schema_view = get_schema_view(
@@ -34,6 +42,18 @@ urlpatterns = [
          CRMAttachmentView.as_view(), name="crm-attachment"),
     path("api/v1/crm-attachments/<uuid:organization_id>/<uuid:tenant_id>/<uuid:attachment_id>/complete",
          CRMAttachmentCompleteView.as_view(), name="crm-attachment-complete"),
+    path("api/v1/event-media/grants", EventMediaGrantCreateView.as_view(), name="event-media-grants"),
+    path("api/v1/event-media/grants/<uuid:grant_id>", EventMediaGrantRevokeView.as_view(), name="event-media-grant"),
+    path("api/v1/event-media/grants/<uuid:grant_id>/uploads",
+         EventMediaUploadCreateView.as_view(), name="event-media-uploads"),
+    path("api/v1/event-media/grants/<uuid:grant_id>/uploads/<uuid:upload_id>",
+         EventMediaUploadDeleteView.as_view(), name="event-media-upload"),
+    path("api/v1/event-media/grants/<uuid:grant_id>/uploads/<uuid:upload_id>/complete",
+         EventMediaUploadCompleteView.as_view(), name="event-media-complete"),
+    path("api/v1/event-media/grants/<uuid:grant_id>/uploads/<uuid:upload_id>/download",
+         EventMediaDownloadView.as_view(), name="event-media-upload-download"),
+    path("api/v1/event-media/grants/<uuid:grant_id>/files/<uuid:file_id>/download",
+         EventMediaDownloadView.as_view(), name="event-media-file-download"),
     path("s/<str:token>", FileShareResolveView.as_view(), name="file-share-resolve"),
     path("<uuid:file_id>", FileResolveView.as_view(), name="file-resolve"),
 ]
