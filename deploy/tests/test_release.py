@@ -16,6 +16,13 @@ spec.loader.exec_module(loader)
 
 
 class ReleaseGuardsTests(unittest.TestCase):
+    def pg_ca(self):
+        return {'ConfigName': release.PG_CA_CONFIG, 'ConfigID': 'fixture-ca',
+                'File': {'Name': release.PG_CA_TARGET, 'Mode': 0o444}}
+
+    def pg_transport(self):
+        return {'Configs': [self.pg_ca()], 'Hosts': [f'{release.PG_RELAY} {release.PG_HOST}']}
+
     def test_public_python_defaults_do_not_count_as_inline_runtime_secrets(self):
         release.verify_container_environment(['PATH=/usr/local/bin','LANG=C.UTF-8'],
             ['PATH=/usr/local/bin','LANG=C.UTF-8'],{'PATH':'/usr/local/bin','LANG':'C.UTF-8','DB_PASSWORD':'synthetic'})
@@ -30,8 +37,8 @@ class ReleaseGuardsTests(unittest.TestCase):
                 release.verify_container_environment(actual,defaults,values)
 
     def config(self):
-        return {'SECRET_KEY':'synthetic-only-secret','DB_NAME':'synthetic','DB_USER':'postgres',
-            'DB_PASSWORD':'synthetic-only','DB_HOST':'postgres','ALLOWED_HOSTS':'storage.arnatech.id',
+        return {'SECRET_KEY':'synthetic-only-secret',**release.PG_BINDING,
+            'DB_PASSWORD':'synthetic-only','ALLOWED_HOSTS':'storage.arnatech.id',
             'SSO_INTROSPECTION_CLIENT_ID':'synthetic-inspector',
             'SSO_INTROSPECTION_CLIENT_SECRET':'synthetic-only','S3_ACCESS_KEY_ID':'synthetic-only','S3_SECRET_ACCESS_KEY':'synthetic-only','S3_BUCKET_NAME':'synthetic-bucket','S3_ENDPOINT_URL':'https://s3.test'}
 
@@ -43,12 +50,15 @@ class ReleaseGuardsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):release.validate_configuration(self.config(),original)
 
     def test_config_preserves_db_binding_and_rejects_wrong_sso_or_demo_seed(self):
-        for field,value in [('DB_HOST','other'),('DB_PASSWORD','other'),('DEBUG','true'),
+        for field,value in [('DEBUG','true'),
                             ('SEED_DEMO_DATA','true'),('JWT_AUDIENCE','arna-commerce')]:
             with self.subTest(field=field):
                 with self.assertRaises(RuntimeError):release.validate_configuration({**self.config(),field:value},self.config())
         result=release.validate_configuration(self.config(),self.config())
         self.assertEqual(result['PUBLIC_KEY_PATH'],'/run/secrets/storage_sso_public')
+        self.assertEqual(result['PGSSLMODE'],'verify-full')
+        with self.assertRaises(RuntimeError):
+            release.validate_configuration(self.config(),{**self.config(),'DB_HOST':'old-primary'})
 
     def test_only_exact_registry_digest_is_accepted(self):
         self.assertTrue(release.digest_valid('ardzix/file_manager@sha256:'+'a'*64))
@@ -70,8 +80,10 @@ class ReleaseGuardsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):release.wait_task('synthetic',seconds=1)
 
     def test_unknown_live_mount_stops_update_instead_of_dropping_it(self):
-        record={'migration':'complete_exit_0','status':'migrated','digest':'ardzix/file_manager@sha256:'+'a'*64}
-        state={'Version':{'Index':1},'Spec':{'TaskTemplate':{'ContainerSpec':{'Mounts':[{'Target':'/customer-data'}]}}}}
+        record={'migration':'complete_exit_0','status':'migrated','digest':'ardzix/file_manager@sha256:'+'a'*64,
+                'postgres_ca':self.pg_ca()}
+        container={**self.pg_transport(),'Mounts':[{'Target':'/customer-data'}]}
+        state={'Version':{'Index':1},'Spec':{'TaskTemplate':{'ContainerSpec':container}}}
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)
             (path/'previous-service.json').write_text(json.dumps(state))
@@ -107,14 +119,15 @@ class ReleaseGuardsTests(unittest.TestCase):
         self.assertIn('STORAGE_RUNTIME_SECRET_PATH=/run/secrets/storage_runtime',args)
 
     def test_verify_rejects_inline_credentials_even_with_correct_secret_mounts(self):
-        record={'secrets':{'runtime':'release-config','public':'release-key'}}
-        state={'Env':['STORAGE_RUNTIME_SECRET_PATH=/run/secrets/storage_runtime'],
+        record={'secrets':{'runtime':'release-config','public':'release-key'},'postgres_ca':self.pg_ca()}
+        state={**self.pg_transport(),'Env':['STORAGE_RUNTIME_SECRET_PATH=/run/secrets/storage_runtime'],
                'Secrets':[{'SecretName':name,'File':{'Name':target,'Mode':0o400}}
                           for name,target in [('release-config','storage_runtime'),('release-key','storage_sso_public')]]}
         release.verify_runtime_spec(state,record)
         for bad in ({**state,'Env':state['Env']+['DB_PASSWORD=synthetic']},
                     {**state,'Secrets':state['Secrets'][:1]},
-                    {**state,'Mounts':[{'Target':'/app/.env'}]}):
+                    {**state,'Mounts':[{'Target':'/app/.env'}]},
+                    {**state,'Hosts':[]}):
             with self.assertRaises(RuntimeError):release.verify_runtime_spec(bad,record)
 
     def test_next_release_compares_private_existing_db_and_s3_not_only_pointer(self):
@@ -122,8 +135,20 @@ class ReleaseGuardsTests(unittest.TestCase):
         with patch.object(release,'run',return_value=json.dumps(self.config())):
             previous=release.baseline_configuration(pointer,'synthetic-container')
         self.assertEqual(previous,self.config())
-        with self.assertRaises(RuntimeError):
-            release.validate_configuration({**self.config(),'DB_PASSWORD':'changed'},previous)
+        result=release.validate_configuration({**self.config(),'DB_HOST':'old','DB_PASSWORD':'changed'},previous)
+        self.assertEqual(result['DB_HOST'],previous['DB_HOST'])
+        self.assertEqual(result['DB_PASSWORD'],previous['DB_PASSWORD'])
+
+    def test_migration_task_uses_the_live_ca_and_private_relay(self):
+        task = {'ContainerSpec': self.pg_transport(), 'Networks': [{'Target':'private'}]}
+        record = {'postgres_ca':self.pg_ca(),'digest':'fixture','secrets':{'public':'pub','runtime':'run'}}
+        with patch.object(release,'service_info',return_value={'Spec':{'TaskTemplate':task}}), \
+                patch.object(release,'run') as command, patch.object(release,'wait_task'), \
+                patch.object(release.subprocess,'run'):
+            release.gate(Path('/fixture'),record,'storage-migrate',migration=True)
+            args = command.call_args.args[0]
+            self.assertIn('source='+release.PG_CA_CONFIG+',target='+release.PG_CA_TARGET+',mode=0444',args)
+            self.assertIn(f'{release.PG_HOST}:{release.PG_RELAY}',args)
 
     def test_cloud_archive_mismatch_stops_before_docker_load(self):
         with tempfile.TemporaryDirectory() as folder:

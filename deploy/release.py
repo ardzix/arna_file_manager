@@ -16,6 +16,13 @@ SERVICE = 'file_manager'
 REPOSITORY = 'ardzix/file_manager'
 PUBLIC_KEY_TARGET = 'storage_sso_public'
 RUNTIME_TARGET = 'storage_runtime'
+PG_CA_CONFIG = 'arna-pg-vps-ca-20261215'
+PG_CA_TARGET = '/run/secrets/arna_pg_vps_ca'
+PG_HOST = 'pg-prod.arnatech.internal'
+PG_RELAY = '172.18.0.1'
+PG_BINDING = {'DB_HOST': PG_HOST, 'DB_PORT': '15432',
+              'DB_USER': 'arna_file_manager_runtime', 'DB_NAME': 'arna_file_manager_db'}
+PG_VERIFY = {'PGSSLMODE': 'verify-full', 'PGSSLROOTCERT': PG_CA_TARGET, 'PGHOSTADDR': PG_RELAY}
 
 
 def private_json(path, value):
@@ -47,6 +54,10 @@ def digest_valid(digest):
 
 
 def validate_configuration(values, old):
+    if any(old.get(key) != expected for key, expected in PG_BINDING.items()) or not old.get('DB_PASSWORD'):
+        raise RuntimeError('Existing File Manager runtime does not use the approved PostgreSQL binding')
+    # Keep the migrated secret while allowing Jenkins to maintain the other settings.
+    values = {**values, **PG_BINDING, 'DB_PASSWORD': old['DB_PASSWORD'], **PG_VERIFY}
     required = ('SECRET_KEY','DB_NAME','DB_USER','DB_PASSWORD','DB_HOST','ALLOWED_HOSTS',
                 'SSO_INTROSPECTION_CLIENT_ID','SSO_INTROSPECTION_CLIENT_SECRET','S3_ACCESS_KEY_ID','S3_SECRET_ACCESS_KEY','S3_BUCKET_NAME','S3_ENDPOINT_URL')
     missing=[key for key in required if not values.get(key) or values[key].startswith('<')]
@@ -105,6 +116,18 @@ def verify_runtime_spec(container_spec, record):
         raise RuntimeError('Runtime secret mounts differ from the tested release')
     if any(s.get('File',{}).get('Mode')!=0o400 for s in mounted) or container_spec.get('Mounts'):
         raise RuntimeError('Runtime secrets must be mounted read-only with mode 0400 and no legacy binds')
+    if postgres_transport(container_spec) != record.get('postgres_ca'):
+        raise RuntimeError('Runtime PostgreSQL CA differs from the tested release')
+
+
+def postgres_transport(container_spec):
+    entries = [cfg for cfg in container_spec.get('Configs', [])
+               if cfg.get('File', {}).get('Name') == PG_CA_TARGET]
+    if (len(entries) != 1 or entries[0].get('ConfigName') != PG_CA_CONFIG
+            or not entries[0].get('ConfigID') or entries[0]['File'].get('Mode') != 0o444
+            or f'{PG_RELAY} {PG_HOST}' not in container_spec.get('Hosts', [])):
+        raise RuntimeError('Live File Manager service lacks the approved PostgreSQL CA or relay')
+    return entries[0]
 
 
 def prepare_image(folder, source, commit, tag):
@@ -218,13 +241,18 @@ def build(commit, folder):
 
 
 def gate(folder, record, name, code=None, migration=False):
-    cs=service_info()['Spec']['TaskTemplate']['ContainerSpec']
+    task = service_info()['Spec']['TaskTemplate']
+    ca = postgres_transport(task['ContainerSpec'])
+    if ca != record.get('postgres_ca'):
+        raise RuntimeError('PostgreSQL CA changed after release preparation')
     manager=run(['docker','info','--format','{{.Swarm.NodeID}}']).strip()
     args=['docker','service','create','--detach=true','--with-registry-auth','--name',name,
           '--restart-condition','none','--limit-memory','384M','--constraint','node.id=='+manager,
           '--entrypoint','python','--env','STORAGE_RUNTIME_SECRET_PATH=/run/secrets/'+RUNTIME_TARGET]
-    for network in service_info()['Spec']['TaskTemplate']['Networks']:
+    for network in task['Networks']:
         args+=['--network',network['Target']]
+    args += ['--config', 'source=' + ca['ConfigName'] + ',target=' + PG_CA_TARGET + ',mode=0444',
+             '--host', f'{PG_HOST}:{PG_RELAY}']
     for key,target in [('runtime',RUNTIME_TARGET),('public',PUBLIC_KEY_TARGET)]:
         args+=['--secret','source='+record['secrets'][key]+',target='+target+',mode=0400']
     args+=[record['digest']]
@@ -258,6 +286,7 @@ def migrate(commit, folder):
     values=json.loads(run(['docker','run','--rm','--network','none','--mount','type=bind,src='+str(folder/'runtime.env')+',dst=/input/runtime.env,readonly','--entrypoint','python',record['digest'],'-c',parse]))
     old=baseline_configuration(baseline['Spec']['TaskTemplate']['ContainerSpec'],ids[0])
     values=validate_configuration(values,old)
+    record['postgres_ca'] = postgres_transport(baseline['Spec']['TaskTemplate']['ContainerSpec'])
     oldkey=run(['docker','exec',ids[0],'python','-c',"import django;django.setup();from django.conf import settings;from pathlib import Path;import sys;sys.stdout.write(Path(settings.PUBLIC_KEY_PATH).read_text())"])
     public=(folder/'public.pem').read_text()
     if public.strip()!=oldkey.strip():
@@ -275,7 +304,9 @@ from django.db import connection
 from django.core.management import call_command
 from apps.authn.introspection import inspector_probe
 call_command('check')
-with connection.cursor() as cursor:cursor.execute('SELECT 1');cursor.fetchone()
+with connection.cursor() as cursor:
+    cursor.execute('SELECT ssl AND NOT pg_is_in_recovery() FROM pg_stat_ssl WHERE pid = pg_backend_pid()')
+    if cursor.fetchone() != (True,): raise RuntimeError('File Manager PostgreSQL TLS primary gate failed')
 assert inspector_probe()
 print('DB, configuration and SSO inspector verified')"""
     gate(folder,record,'storage-validate-'+commit[:12],validate)
@@ -318,7 +349,11 @@ def verify(commit, folder):
     verify_container_environment(item['Config'].get('Env',[]),image['Config'].get('Env',[]),values)
     code="""import django;django.setup()
 from django.core.management import call_command
+from django.db import connection
 from apps.authn.introspection import inspector_probe
+with connection.cursor() as cursor:
+    cursor.execute('SELECT ssl AND NOT pg_is_in_recovery() FROM pg_stat_ssl WHERE pid = pg_backend_pid()')
+    if cursor.fetchone() != (True,): raise RuntimeError('File Manager PostgreSQL TLS primary gate failed')
 call_command('migrate',check=True)
 assert inspector_probe()
 print('Storage API, schema and SSO inspector verified')"""
@@ -344,6 +379,8 @@ def roll(commit, folder):
     if current['Version']['Index']!=baseline['Version']['Index']:
         raise RuntimeError('Production service changed after migration preparation; review before rollout')
     cs=current['Spec']['TaskTemplate']['ContainerSpec']
+    if postgres_transport(cs) != record.get('postgres_ca'):
+        raise RuntimeError('PostgreSQL CA changed before rollout')
     args=['docker','service','update','--detach=true','--with-registry-auth','--image',record['digest'],
           '--update-parallelism','1','--update-order','start-first','--update-delay','10s','--update-monitor','60s',
           '--update-failure-action','rollback','--rollback-parallelism','1','--rollback-order','stop-first',
