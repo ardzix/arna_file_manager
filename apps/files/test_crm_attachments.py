@@ -10,10 +10,12 @@ from unittest.mock import patch
 import jwt
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from botocore.response import StreamingBody
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 from apps.authn.authentication import TokenPrincipal
 
@@ -24,6 +26,13 @@ from .models import CRMAttachment
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aGk0AAAAASUVORK5CYII="
 )
+
+
+class RawAttachmentStream(io.BytesIO):
+    def __exit__(self, *args):
+        # Closing an unwrapped HTTP stream's context is not a substitute for
+        # explicitly closing the StreamingBody that owns it.
+        return False
 
 
 class CRMAttachmentTests(TestCase):
@@ -56,6 +65,111 @@ class CRMAttachmentTests(TestCase):
 
     def complete(self):
         return self.client.post(self.path + "/complete", {}, format="json")
+
+    def stage_stream(self, data=PNG, declared_size=None, read_error=None):
+        raw = RawAttachmentStream(data)
+        size = len(data) if declared_size is None else declared_size
+        body = StreamingBody(raw, size)
+        read_patcher = patch.object(body, "read", wraps=body.read)
+        close_patcher = patch.object(body, "close", wraps=body.close)
+        read = read_patcher.start()
+        close = close_patcher.start()
+        self.addCleanup(read_patcher.stop)
+        self.addCleanup(close_patcher.stop)
+        self.addCleanup(raw.close)
+        if read_error is not None:
+            error_patcher = patch.object(raw, "read", side_effect=read_error)
+            error_patcher.start()
+            self.addCleanup(error_patcher.stop)
+        self.s3.get_object.return_value = {"Body": body, "ContentLength": size}
+        return raw, read, close
+
+    def assert_attachment_is_unpublished(self):
+        self.assertIsNone(CRMAttachment.objects.get().ready_at)
+        self.assertEqual(self.client.get(self.path).status_code, 404)
+        self.s3.put_object.assert_not_called()
+
+    def test_streaming_body_success_reads_and_closes_wrapper(self):
+        self.assertEqual(self.begin().status_code, 201)
+        raw, read, close = self.stage_stream()
+
+        response = self.complete()
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data, self.metadata)
+        read.assert_called_once_with(len(PNG) + 1)
+        close.assert_called_once_with()
+        self.assertTrue(raw.closed)
+        self.assertIsNotNone(CRMAttachment.objects.get().ready_at)
+        self.s3.put_object.assert_called_once()
+        self.assertEqual(self.s3.put_object.call_args.kwargs["Body"], PNG)
+        self.assertEqual(
+            self.s3.put_object.call_args.kwargs["Key"],
+            CRMAttachment.objects.get().storage_key("ready"),
+        )
+
+    def test_streaming_body_validation_failures_close_wrapper_without_publishing(self):
+        self.assertEqual(self.begin().status_code, 201)
+        cases = (
+            (PNG, len(PNG) + 1, False),
+            (PNG[:-1], len(PNG), True),
+            (PNG + b"x", len(PNG), True),
+            (b"x" * len(PNG), len(PNG), True),
+        )
+        for data, reported_size, should_read in cases:
+            with self.subTest(actual_size=len(data), reported_size=reported_size):
+                raw, read, close = self.stage_stream(data, reported_size)
+
+                response = self.complete()
+
+                self.assertEqual(response.status_code, 400, response.data)
+                if should_read:
+                    read.assert_called_once_with(len(PNG) + 1)
+                else:
+                    read.assert_not_called()
+                close.assert_called_once_with()
+                self.assertTrue(raw.closed)
+                self.assert_attachment_is_unpublished()
+
+    def test_streaming_body_transport_errors_are_sanitized_and_retryable(self):
+        self.assertEqual(self.begin().status_code, 201)
+        errors = (
+            ReadTimeoutError(None, "https://sensitive-storage.test", "sensitive timeout"),
+            ProtocolError("sensitive interrupted response"),
+        )
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                raw, read, close = self.stage_stream(read_error=error)
+
+                response = self.complete()
+
+                self.assertEqual(response.status_code, 503, response.data)
+                self.assertEqual(response.data["error"], "storage_unavailable")
+                self.assertNotIn("sensitive", str(response.data))
+                read.assert_called_once_with(len(PNG) + 1)
+                close.assert_called_once_with()
+                self.assertTrue(raw.closed)
+                self.assert_attachment_is_unpublished()
+
+        raw, read, close = self.stage_stream()
+        self.assertEqual(self.complete().status_code, 200)
+        close.assert_called_once_with()
+        self.assertTrue(raw.closed)
+        self.assertIsNotNone(CRMAttachment.objects.get().ready_at)
+        self.s3.put_object.assert_called_once()
+
+    def test_streaming_body_premature_eof_is_unavailable_and_closes_wrapper(self):
+        self.assertEqual(self.begin().status_code, 201)
+        raw, read, close = self.stage_stream(b"", declared_size=len(PNG))
+
+        response = self.complete()
+
+        self.assertEqual(response.status_code, 503, response.data)
+        self.assertEqual(response.data["error"], "storage_unavailable")
+        read.assert_called_once_with(len(PNG) + 1)
+        close.assert_called_once_with()
+        self.assertTrue(raw.closed)
+        self.assert_attachment_is_unpublished()
 
     def test_staging_retry_is_idempotent_and_ready_file_uses_separate_key(self):
         response = self.begin()
