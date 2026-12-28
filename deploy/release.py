@@ -23,6 +23,7 @@ PG_RELAY = '172.18.0.1'
 PG_BINDING = {'DB_HOST': PG_HOST, 'DB_PORT': '15432',
               'DB_USER': 'arna_file_manager_runtime', 'DB_NAME': 'arna_file_manager_db'}
 PG_VERIFY = {'PGSSLMODE': 'verify-full', 'PGSSLROOTCERT': PG_CA_TARGET, 'PGHOSTADDR': PG_RELAY}
+TEST_POSTGRES = 'postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7'
 
 
 def private_json(path, value):
@@ -176,7 +177,7 @@ def test_image(image):
     network='storage-ci-'+suffix
     database=network+'-pg'
     password=secrets.token_urlsafe(32)
-    pg_image=json.loads(run(['docker','inspect','postgres']))[0]['Image']
+    pg_image=TEST_POSTGRES
     try:
         run(['docker','network','create','--internal',network])
         run(['docker','run','-d','--memory','192m','--name',database,'--network',network,
