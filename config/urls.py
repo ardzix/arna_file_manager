@@ -7,6 +7,7 @@ from drf_yasg.views import get_schema_view
 
 from apps.files.views import FileResolveView, FileShareResolveView
 from apps.files.crm_attachments import CRMAttachmentView, CRMAttachmentCompleteView
+from apps.files.eoffice_archive import EOfficeArchiveView
 from apps.files.event_media import (
     EventMediaDownloadView,
     EventMediaGrantCreateView,
@@ -38,6 +39,8 @@ urlpatterns = [
     path("redoc", schema_view.with_ui("redoc", cache_timeout=0), name="redoc"),
     path("api/", include("apps.files.urls")),
     path("api/v1/", include("apps.files.urls")),
+    path("api/v1/eoffice-archive/<uuid:organization_id>/<uuid:tenant_id>/<uuid:artifact_id>",
+         EOfficeArchiveView.as_view(), name="eoffice-archive"),
     path("api/v1/crm-attachments/<uuid:organization_id>/<uuid:tenant_id>/<uuid:attachment_id>",
          CRMAttachmentView.as_view(), name="crm-attachment"),
     path("api/v1/crm-attachments/<uuid:organization_id>/<uuid:tenant_id>/<uuid:attachment_id>/complete",

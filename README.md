@@ -66,4 +66,5 @@ python manage.py runserver
 - APIs are also available under `/api/v1/`; existing `/api/` routes remain aliases.
 - [Device and tenant access](docs/DEVICE_TENANT_ACCESS.md) describes permissions,
   ownership, introspection credentials, migrations and isolated tests.
+- [E-Office archive API](docs/EOFFICE_ARCHIVE.md) describes how the dedicated E-Office service stores and retrieves private PDFs.
 - If S3 credentials are not configured, presign and completion paths return development placeholder URLs and IDs.
