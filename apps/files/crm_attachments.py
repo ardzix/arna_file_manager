@@ -1,6 +1,7 @@
 """Private, scoped staging and delivery for CRM attachments."""
 
 import re
+from contextlib import closing
 from urllib.parse import quote
 from uuid import UUID
 
@@ -148,7 +149,7 @@ class PrivateAttachmentStorage(S3MultipartService):
             raise StorageUnavailable() from exc
 
         try:
-            with staged["Body"] as body:
+            with closing(staged["Body"]) as body:
                 if staged["ContentLength"] != attachment.size_bytes:
                     raise ValidationError("Actual upload size does not match the declared size.")
                 data = body.read(attachment.size_bytes + 1)
